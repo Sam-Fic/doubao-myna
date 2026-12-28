@@ -15,6 +15,7 @@ leave us listening on a stale fd.
 """
 from __future__ import annotations
 
+import errno
 import logging
 import os
 import select
@@ -85,6 +86,9 @@ class EvdevPtt:
         self._paths: list[str] = []
         self._rescan_interval = 1.0
         self._last_rescan = 0.0
+        # 有 fd 因设备消失被摘掉后置位:下一轮周期扫描即使还有别的 fd
+        # 存活也要重新 _scan(),把重插回来的设备重新打开。
+        self._needs_rescan = False
 
     # ---- public ----
 
@@ -145,6 +149,27 @@ class EvdevPtt:
                 pass
         self._fds = []
         self._paths = []
+        self._needs_rescan = False
+
+    def _drop_fd(self, fd: int) -> None:
+        """摘掉并关闭一个失效的 fd(设备被拔掉 / event 节点被删)。
+
+        不能只 continue:被删掉的 event 节点在内核里永远报告可读,
+        select() 会立刻返回、read() 永远 ENODEV,不摘掉就是 100% CPU
+        的忙等。摘掉后置 _needs_rescan,让下一轮周期扫描重新 _scan()。
+        """
+        try:
+            idx = self._fds.index(fd)
+        except ValueError:
+            return
+        self._fds.pop(idx)
+        if idx < len(self._paths):
+            self._paths.pop(idx)
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        self._needs_rescan = True
 
     def _run(self) -> None:
         from gi.repository import GLib  # type: ignore
@@ -156,7 +181,7 @@ class EvdevPtt:
                 now = time.monotonic()
                 if now - self._last_rescan > self._rescan_interval:
                     self._last_rescan = now
-                    if not self._fds:
+                    if not self._fds or self._needs_rescan:
                         if not self._scan():
                             self._notify_error("无可访问的 /dev/input/event* 设备")
                             time.sleep(2.0)
@@ -175,7 +200,13 @@ class EvdevPtt:
                 for fd in rlist:
                     try:
                         data = os.read(fd, _EVENT_SIZE * 16)
-                    except OSError:
+                    except OSError as e:
+                        if e.errno in (errno.EAGAIN, errno.EINTR):
+                            continue
+                        # ENODEV/EBADF:设备没了,摘掉这个 fd;半截缓冲
+                        # 属于死设备,一并丢弃,避免拼进别的设备的数据。
+                        self._drop_fd(fd)
+                        buf = b""
                         continue
                     # read 可能刚好把最后一个事件切成两半:留下的半截
                     # 要接在下一轮 read 前面,不能整段覆盖丢弃。
