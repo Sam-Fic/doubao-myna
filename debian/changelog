@@ -1,3 +1,14 @@
+doubao-input (1.1.9-1) noble; urgency=medium
+
+  * trigger: drop a dead evdev fd instead of spinning on it. When a
+    device is unplugged or its /dev/input/event* node is removed, the
+    kernel keeps reporting the fd as readable, so select() returns at
+    once and read() fails with ENODEV forever — a 100% CPU busy loop.
+    The fd is now closed and removed, its partial buffer discarded, and
+    the next periodic scan re-opens devices that come back.
+
+ -- doubao-input contributors <code-dream@qq.com>  Tue, 29 Dec 2026 03:07:00 +0800
+
 doubao-input (1.1.8-1) noble; urgency=medium
 
   * packaging: fix the generated postinst aborting dpkg configure
